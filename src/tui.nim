@@ -79,6 +79,9 @@ proc executeWithProgress*(paths: FfmpegPaths, info: VideoInfo, settings: EncodeS
   echo &"Estimated Output: {formatEstimateLine(info.fileSizeBytes, est)}"
   echo &"Encoder:          {settings.encoder.displayName} [{settings.encoder.deviceLabel}]"
   echo &"Output File:      {settings.outputPath}"
+  let warn = tradeoffWarnings(settings)
+  if warn.len > 0:
+    echo &"Note:             {warn}"
   echo ""
 
   let res = runEncode(

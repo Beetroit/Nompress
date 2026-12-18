@@ -93,6 +93,7 @@ when defined(windows):
       applyingProfile: bool
       hasSampledEst: bool
       sampledEst: SizeEstimate
+      previewPath: string
 
       hInputEdit: HWND
       hInputBrowse: HWND
@@ -246,9 +247,14 @@ when defined(windows):
       setText(gState.hValueEdit, $v)
       setText(gState.hValueUnit, "% smaller")
     of cmQualityCq:
-      let v = if presetVal > 0.0: clamp(int(round(presetVal)), 12, 54) else: 26
-      discard SendMessageW(gState.hSlider, TBM_SETRANGEMIN, 0, 12)
-      discard SendMessageW(gState.hSlider, TBM_SETRANGEMAX, 1, 54)
+      let encIdx = clamp(getComboIndex(gState.hEncoderCb), 0, max(0, gState.encoders.len - 1))
+      let effB = if gState.encoders.len > 0:
+        (if gState.encoders[encIdx].workerBackends.len > 0: gState.encoders[encIdx].workerBackends[0] else: gState.encoders[encIdx].backend)
+      else: ebNvencHevc
+      let (cqLo, cqHi, cqDef) = cqRangeForBackend(effB)
+      let v = if presetVal > 0.0: clamp(int(round(presetVal)), cqLo, cqHi) else: cqDef
+      discard SendMessageW(gState.hSlider, TBM_SETRANGEMIN, 0, LPARAM(cqLo))
+      discard SendMessageW(gState.hSlider, TBM_SETRANGEMAX, 1, LPARAM(cqHi))
       discard SendMessageW(gState.hSlider, TBM_SETPOS, 1, LPARAM(v))
       setText(gState.hValueEdit, $v)
       setText(gState.hValueUnit, "CQ (lower=better)")
@@ -301,12 +307,25 @@ when defined(windows):
     if gState.queuePaths.len > 1:
       headline &= &"  [Batch: {gState.queuePaths.len} files]"
 
-    setText(gState.hEstimateLbl, headline & "\r\n" & est.note)
+    let warn = tradeoffWarnings(settings)
+    let noteLine = if warn.len > 0: est.note & "\r\n! " & warn else: est.note
+    setText(gState.hEstimateLbl, headline & "\r\n" & noteLine)
+
+  proc updatePostActionButtons() =
+    let hasFinal = gState.lastOutputPath.len > 0 and fileExists(gState.lastOutputPath)
+    let hasPreview = gState.previewPath.len > 0 and fileExists(gState.previewPath)
+    let canOpenFolder = hasFinal or (gState.hasVideo and fileExists(gState.videoInfo.path))
+    let canPlay = (hasFinal or hasPreview) and not gState.isEncoding
+    setText(gState.hPlayBtn, if hasFinal: "Play Result" else: (if hasPreview: "Play Preview" else: "Play Result"))
+    discard EnableWindow(gState.hOpenDirBtn, WINBOOL(if canOpenFolder and not gState.isEncoding: 1 else: 0))
+    discard EnableWindow(gState.hPlayBtn, WINBOOL(if canPlay: 1 else: 0))
 
   proc invalidateSampleEstimate() =
     if gState.hasSampledEst:
       gState.hasSampledEst = false
+    gState.previewPath = ""
     updateEstimateBanner()
+    updatePostActionButtons()
 
   proc applyProfileToGui(prof: SmartProfile) =
     if prof == profCustom:
@@ -342,13 +361,6 @@ when defined(windows):
   proc markCustomProfileIfManual() =
     if not gState.applyingProfile:
       setComboIndex(gState.hProfileCb, ord(profCustom))
-
-  proc updatePostActionButtons() =
-    let canOpenFolder = (gState.lastOutputPath.len > 0 and fileExists(gState.lastOutputPath)) or
-      (gState.hasVideo and fileExists(gState.videoInfo.path))
-    let canPlay = gState.lastOutputPath.len > 0 and fileExists(gState.lastOutputPath) and not gState.isEncoding
-    discard EnableWindow(gState.hOpenDirBtn, WINBOOL(if canOpenFolder and not gState.isEncoding: 1 else: 0))
-    discard EnableWindow(gState.hPlayBtn, WINBOOL(if canPlay: 1 else: 0))
 
   proc refreshOutputControlsForQueue() =
     let isBatch = gState.queuePaths.len > 1
@@ -710,8 +722,8 @@ when defined(windows):
     y += 28
 
     # Estimate Banner
-    gState.hEstimateLbl = createCtrl(hwnd, "STATIC", "Select or drop video file(s) to see current size and estimated output.", 0, pad, y, winW, 44, ID_ESTIMATE_LBL, 0, gState.fontBold)
-    y += 48
+    gState.hEstimateLbl = createCtrl(hwnd, "STATIC", "Select or drop video file(s) to see current size and estimated output.", 0, pad, y, winW, 62, ID_ESTIMATE_LBL, 0, gState.fontBold)
+    y += 66
 
     # Progress Bar + Status
     gState.hProgressBar = createCtrl(hwnd, "msctls_progress32", "", PBS_SMOOTH, pad, y, winW, 22, ID_PROGRESS_BAR)
@@ -851,7 +863,12 @@ when defined(windows):
         if gState.encoders.len == 0:
           discard MessageBoxW(hwnd, newWideCString("No working FFmpeg encoder found."), newWideCString("VidTool"), MB_OK or MB_ICONERROR)
           return 0
-        let settings = getCurrentSettings()
+        var settings = getCurrentSettings()
+        if gState.hasSampledEst and gState.queuePaths.len <= 1:
+          if gState.sampledEst.sampledCq > 0:
+            settings.sampledCqOverride = gState.sampledEst.sampledCq
+          if gState.sampledEst.sampledContent != ctAuto:
+            settings.sampledContent = gState.sampledEst.sampledContent
         if gState.queuePaths.len <= 1:
           if settings.outputPath.len == 0:
             discard MessageBoxW(hwnd, newWideCString("Please specify an output file path."), newWideCString("VidTool"), MB_OK or MB_ICONINFORMATION)
@@ -889,8 +906,13 @@ when defined(windows):
                                 newWideCString("/select,\"" & target & "\""), nil, SW_SHOW)
 
       elif id == ID_PLAY_BTN and code == BN_CLICKED:
-        if gState.lastOutputPath.len > 0 and fileExists(gState.lastOutputPath):
-          discard ShellExecuteW(hwnd, newWideCString("open"), newWideCString(gState.lastOutputPath), nil, nil, SW_SHOW)
+        let target = if gState.lastOutputPath.len > 0 and fileExists(gState.lastOutputPath):
+          gState.lastOutputPath
+        elif gState.previewPath.len > 0 and fileExists(gState.previewPath):
+          gState.previewPath
+        else: ""
+        if target.len > 0:
+          discard ShellExecuteW(hwnd, newWideCString("open"), newWideCString(target), nil, nil, SW_SHOW)
 
       elif id == ID_RECAL_BTN and code == BN_CLICKED:
         if not gState.isEncoding and not gState.isSampling:
@@ -917,8 +939,13 @@ when defined(windows):
       if ok and item.ok:
         gState.sampledEst = item.est
         gState.hasSampledEst = true
+        gState.previewPath = item.est.previewPath
         updateEstimateBanner()
-        setText(gState.hStatusLbl, "Perceptual probe / sample complete.")
+        updatePostActionButtons()
+        if gState.previewPath.len > 0 and fileExists(gState.previewPath):
+          setText(gState.hStatusLbl, "Sample complete — click 'Play Preview' to inspect quality before encoding!")
+        else:
+          setText(gState.hStatusLbl, "Perceptual probe / sample complete.")
       elif ok:
         setText(gState.hStatusLbl, "Sample failed: " & item.err)
       else:
@@ -1029,7 +1056,7 @@ when defined(windows):
       0, clsName,
       newWideCString("VidTool v2 - Perceptual GPU+CPU Video Optimizer"),
       WS_OVERLAPPEDWINDOW and not WS_MAXIMIZEBOX and not WS_THICKFRAME,
-      CW_USEDEFAULT, CW_USEDEFAULT, 788, 706,
+      CW_USEDEFAULT, CW_USEDEFAULT, 788, 724,
       nil, nil, hInst, nil
     )
     if hwnd == nil:

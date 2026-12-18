@@ -633,8 +633,8 @@ proc runEncode*(
   let primaryBackend = if settings.encoder.workerBackends.len > 0: settings.encoder.workerBackends[0] else: settings.encoder.backend
   let primaryCaps = if settings.encoder.workerCaps.len > 0: settings.encoder.workerCaps[0] else: settings.encoder.caps
 
-  # Step 1: Content-Type Intelligence (~0.4s when Auto & not Fastest)
-  var resolvedContent = settings.contentType
+  # Step 1: Content-Type Intelligence (~0.4s when Auto & not Fastest; reuse Sample/Probe result if available)
+  var resolvedContent = if settings.sampledContent != ctAuto: settings.sampledContent else: settings.contentType
   if resolvedContent == ctAuto and settings.preset != spFastest:
     onProgress(EncodeProgress(totalDurationSec: videoDur, pct: 0.5, statusDetail: "Analyzing content type..."))
     resolvedContent = classifyContentType(ffmpegPath, info, settings.contentType, settings.ffmpegCaps.hasMpdecimate, cancelFlag)
@@ -644,9 +644,12 @@ proc runEncode*(
   if cancelFlag != nil and cancelFlag[].load():
     return EncodeResult(success: false, cancelled: true, outputPath: settings.outputPath, elapsedSec: epochTime() - startTime, errorMsg: "Cancelled by user.")
 
-  # Step 2: Perceptual Auto-Pilot or CQ-to-Target-Size Calibration
+  # Step 2: Perceptual Auto-Pilot or CQ-to-Target-Size Calibration (skip if Sample/Probe already found CQ!)
   var chosenCq = -1
-  if settings.mode == cmAutoPerceptual:
+  if settings.sampledCqOverride > 0 and settings.mode in [cmAutoPerceptual, cmTargetSizeMb, cmReductionPct]:
+    chosenCq = settings.sampledCqOverride
+    onProgress(EncodeProgress(totalDurationSec: videoDur, pct: 1.5, statusDetail: &"Reusing sampled CQ {chosenCq}..."))
+  elif settings.mode == cmAutoPerceptual:
     let searchRes = findOptimalCqPerceptual(
       ffmpegPath, info, settings, primaryBackend, primaryCaps, resolvedContent, cancelFlag,
       onStatus = proc(msg: string) =
@@ -764,7 +767,8 @@ proc runEncode*(
           prog.etaSec = (info.durationSec - prog.outTimeSec) / prog.speedX
         let cqTag = if chosenCq >= 0: &"CQ {chosenCq} | " else: ""
         let cTag = if resolvedContent == ctScreen: "Screen" elif resolvedContent == ctAnimation: "Anime" else: "Live"
-        prog.statusDetail = &"{cqTag}{cTag}"
+        let modeTag = if settings.enableDedup and settings.encoder.isTurbo: " | Single-engine (VFR Dedup)" else: ""
+        prog.statusDetail = &"{cqTag}{cTag}{modeTag}"
         onProgress(prog)
       else:
         discard
@@ -796,6 +800,69 @@ proc runEncode*(
     resolvedContent, chosenCq, false, cancelFlag, onProgress
   )
 
+proc renderPreviewClip*(
+  ffmpegPath: string,
+  info: VideoInfo,
+  settings: EncodeSettings,
+  backend: EncoderBackend,
+  caps: EncoderCaps,
+  cqOverride: int,
+  resolvedContent: ContentType
+): string {.gcsafe.} =
+  ## Renders a real playable ~3s preview clip from the middle of the video using exact final settings
+  ## into the system temp folder so users can inspect sharpness/text before committing to a long encode.
+  let videoDur = if info.videoDurationSec > 0.0: info.videoDurationSec else: max(1.0, info.durationSec)
+  let previewDur = min(3.0, max(1.0, videoDur))
+  let previewStart = if videoDur > 4.0: clamp(videoDur * 0.50 - previewDur * 0.5, 0.0, videoDur - previewDur) else: 0.0
+  let ext = preferredExtFor(backend, settings.audioMode)
+  let outP = getTempDir() / ("vidtool_preview" & ext)
+
+  if backend == ebCpuSvtAv1Ext and settings.ffmpegCaps.svtAv1EncApp.len > 0:
+    let (ok, _) = runExternalSvtAv1Encode(
+      ffmpegPath, settings.ffmpegCaps.svtAv1EncApp,
+      info, settings, outP,
+      startSec = previewStart, durSec = previewDur,
+      cqVal = if cqOverride > 0: cqOverride else: settings.qualityValue,
+      resolvedContent = resolvedContent, isChunk = true
+    )
+    if ok and fileExists(outP): return outP
+    return ""
+
+  var prevSettings = settings
+  prevSettings.overwrite = true
+  let args = buildFfmpegArgs(
+    info, prevSettings, backend, caps, outP,
+    startSec = previewStart, durSec = previewDur,
+    isChunk = false, isHeterogeneousChunk = false,
+    cqOverride = cqOverride, resolvedContent = resolvedContent,
+    forSample = false
+  )
+  # Remove -progress pipe:1 -nostats since preview is silent and fast
+  var cleanArgs: seq[string] = @[]
+  var skipNext = false
+  for a in args:
+    if skipNext:
+      skipNext = false; continue
+    if a == "-progress":
+      skipNext = true; continue
+    if a == "-nostats":
+      continue
+    cleanArgs.add(a)
+
+  try:
+    let p = startProcess(ffmpegPath, args = cleanArgs, options = {poStdErrToStdOut})
+    registerPid(p.processID())
+    var line = ""
+    while p.outputStream().readLine(line): discard
+    let code = p.waitForExit()
+    unregisterPid(p.processID())
+    p.close()
+    if code == 0 and fileExists(outP):
+      return outP
+  except OSError:
+    discard
+  return ""
+
 proc runSampleEstimate*(
   ffmpegPath: string,
   info: VideoInfo,
@@ -809,8 +876,10 @@ proc runSampleEstimate*(
     let r = findOptimalCqPerceptual(ffmpegPath, info, settings, primaryBackend, primaryCaps, resolvedContent)
     if not r.ok:
       return (false, SizeEstimate(), "Auto-Pilot sample failed: " & r.errMsg)
+    let previewFile = renderPreviewClip(ffmpegPath, info, settings, primaryBackend, primaryCaps, r.optimalCq, resolvedContent)
     let mName = metricShortName(settings.metric)
     let audKbps = effectiveAudioKbps(info, settings.audioMode)
+    let prevHint = if previewFile.len > 0: " | Preview ready!" else: ""
     let est = SizeEstimate(
       estimatedBytes: r.projectedBytes,
       minEstimatedBytes: int64(float(r.projectedBytes) * 0.88),
@@ -825,7 +894,9 @@ proc runSampleEstimate*(
       isSampled: true,
       sampledCq: r.optimalCq,
       sampledMetricScore: r.achievedScore,
-      note: &"Auto-Pilot found CQ {r.optimalCq} ({mName} {r.achievedScore:.1f}) | ~{r.projectedVideoKbps}k + {audKbps}k audio | Content: {$resolvedContent}"
+      sampledContent: resolvedContent,
+      previewPath: previewFile,
+      note: &"Auto-Pilot found CQ {r.optimalCq} ({mName} {r.achievedScore:.1f}) | ~{r.projectedVideoKbps}k + {audKbps}k audio | {$resolvedContent}{prevHint}"
     )
     return (true, est, "")
 
@@ -881,6 +952,7 @@ proc runSampleEstimate*(
         sumScore += sc.score
         inc scoreCount
 
+  let previewFile = renderPreviewClip(ffmpegPath, info, settings, primaryBackend, primaryCaps, cqUse, resolvedContent)
   let measuredVideoKbps = max(40, int((float(sumVidBytes) * 8.0 / max(0.5, sumDur)) / 1000.0))
   let audioKbps = effectiveAudioKbps(info, settings.audioMode)
   let projTotalBytes = int64(float(bytesForStreams(measuredVideoKbps, audioKbps, videoDur, audioDur)) * 1.008)
@@ -888,6 +960,7 @@ proc runSampleEstimate*(
   let savings = (1.0 - float(projTotalBytes) / float(origBytes)) * 100.0
   let avgScore = if scoreCount > 0: sumScore / float(scoreCount) else: 0.0
   let scoreStr = if scoreCount > 0: &" | Est. XPSNR: {avgScore:.1f}" else: ""
+  let prevHint = if previewFile.len > 0: " | Preview ready!" else: ""
 
   let est = SizeEstimate(
     estimatedBytes: projTotalBytes,
@@ -901,7 +974,10 @@ proc runSampleEstimate*(
     qualityLabel: if scoreCount > 0: &"XPSNR {avgScore:.1f}" else: "Sampled",
     isExact: false,
     isSampled: true,
+    sampledCq: cqUse,
     sampledMetricScore: avgScore,
-    note: &"Sampled {starts.len}x1.5s: ~{measuredVideoKbps}k + {audioKbps}k audio{scoreStr} | Content: {$resolvedContent}"
+    sampledContent: resolvedContent,
+    previewPath: previewFile,
+    note: &"Sampled {starts.len}x1.5s: ~{measuredVideoKbps}k + {audioKbps}k audio{scoreStr} | {$resolvedContent}{prevHint}"
   )
   return (true, est, "")

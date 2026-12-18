@@ -46,7 +46,8 @@ CLI Options:
   --audio <opt>             copy | opus96 | opus64 | aac128 | aac96 | none
   --verify / --no-verify    Post-encode perceptual quality scorecard (default: on)
   --dry-run                 Show current size & estimated output without encoding
-  --sample                  Run perceptual probe / 3-slice sample estimate (~2-5s)
+  --sample                  Run perceptual probe + 3s playable preview clip (~2-5s)
+  --preview                 Alias for --sample (prints saved preview clip path)
   --list-encoders           Print detected hardware capabilities & encoders
   --recalibrate             Force re-benchmark of local GPUs & CPU capabilities
   -y, --overwrite           Overwrite output file if it exists (default: true)
@@ -151,7 +152,7 @@ proc main(): int =
       of "no-open": webOpen = false
       of "list-encoders": listEncoders = true
       of "dry-run": dryRun = true; hasCliEncodeFlag = true
-      of "sample": runSample = true; dryRun = true; hasCliEncodeFlag = true
+      of "sample", "preview": runSample = true; dryRun = true; hasCliEncodeFlag = true
       of "recalibrate": forceRecalibrate = true
       of "y", "overwrite": overwrite = true
       of "o", "out": outputFile = nextVal(); hasCliEncodeFlag = true
@@ -335,6 +336,8 @@ proc main(): int =
       echo &"Encoder:          {settings.encoder.displayName} [{settings.encoder.deviceLabel}]"
       echo &"Estimated Output: {formatEstimateLine(probeRes.info.fileSizeBytes, est)}"
       echo &"Details:          {est.note}"
+      if est.previewPath.len > 0:
+        echo &"Preview Clip:     {est.previewPath}"
       return 0
 
     return executeWithProgress(paths, probeRes.info, settings)

@@ -177,6 +177,8 @@ type
     verifyQuality*: bool       # Fast post-encode quality scorecard
     noBloatGuard*: bool        # Warn when compressed output >= 95% of source
     overwrite*: bool
+    sampledCqOverride*: int    # >=0 to reuse CQ found by Sample/Probe
+    sampledContent*: ContentType # != ctAuto to reuse detected content type
     ffmpegCaps*: FfmpegCaps
 
   SizeEstimate* = object
@@ -193,6 +195,8 @@ type
     isSampled*: bool
     sampledCq*: int
     sampledMetricScore*: float
+    sampledContent*: ContentType
+    previewPath*: string
     note*: string
 
   EncodeProgress* = object

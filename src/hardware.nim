@@ -809,7 +809,14 @@ proc detectEncoders*(paths: FfmpegPaths, forceRecalibrate = false): seq[EncoderD
   if av1Gpus.len >= 2:
     var names: seq[string] = @[]; var wts: seq[float] = @[]; var cps: seq[EncoderCaps] = @[]
     for b in av1Gpus:
-      names.add($b); wts.add(max(10.0, prof.nvencAv1Fps)); cps.add(capsForBackend(prof, b))
+      names.add($b)
+      let w = case b
+        of ebNvencAv1: max(10.0, prof.nvencAv1Fps)
+        of ebQsvAv1:   max(10.0, prof.qsvFps)
+        of ebAmfAv1:   max(10.0, prof.amfFps)
+        of ebVaapiAv1: max(10.0, prof.vaapiFps)
+        else: 10.0
+      wts.add(w); cps.add(capsForBackend(prof, b))
     result.add(EncoderDevice(
       backend: ebTurboAv1Gpu, codecName: "turbo_av1_gpu",
       displayName: "TURBO Parallel AV1 (All GPUs)", deviceLabel: names.join(" + "),
@@ -821,7 +828,15 @@ proc detectEncoders*(paths: FfmpegPaths, forceRecalibrate = false): seq[EncoderD
   if hevcGpus.len >= 2:
     var names: seq[string] = @[]; var wts: seq[float] = @[]; var cps: seq[EncoderCaps] = @[]
     for b in hevcGpus:
-      names.add($b); wts.add(max(10.0, prof.nvencHevcFps)); cps.add(capsForBackend(prof, b))
+      names.add($b)
+      let w = case b
+        of ebNvencHevc: max(10.0, prof.nvencHevcFps)
+        of ebQsvHevc:   max(10.0, prof.qsvFps)
+        of ebAmfHevc:   max(10.0, prof.amfFps)
+        of ebVaapiHevc: max(10.0, prof.vaapiFps)
+        of ebVtHevc:    max(10.0, prof.vtFps)
+        else: 10.0
+      wts.add(w); cps.add(capsForBackend(prof, b))
     result.add(EncoderDevice(
       backend: ebTurboHevcGpu, codecName: "turbo_hevc_gpu",
       displayName: "TURBO Parallel HEVC (All GPUs)", deviceLabel: names.join(" + "),
@@ -833,7 +848,15 @@ proc detectEncoders*(paths: FfmpegPaths, forceRecalibrate = false): seq[EncoderD
   if h264Gpus.len >= 2:
     var names: seq[string] = @[]; var wts: seq[float] = @[]; var cps: seq[EncoderCaps] = @[]
     for b in h264Gpus:
-      names.add($b); wts.add(max(10.0, prof.nvencFps)); cps.add(capsForBackend(prof, b))
+      names.add($b)
+      let w = case b
+        of ebNvencH264: max(10.0, prof.nvencFps)
+        of ebQsvH264:   max(10.0, prof.qsvFps)
+        of ebAmfH264:   max(10.0, prof.amfFps)
+        of ebVaapiH264: max(10.0, prof.vaapiFps)
+        of ebVtH264:    max(10.0, prof.vtFps)
+        else: 10.0
+      wts.add(w); cps.add(capsForBackend(prof, b))
     result.add(EncoderDevice(
       backend: ebTurboGpu, codecName: "turbo_gpu",
       displayName: "TURBO Parallel H.264 (All GPUs)", deviceLabel: names.join(" + "),

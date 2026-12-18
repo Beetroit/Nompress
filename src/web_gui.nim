@@ -163,7 +163,7 @@ proc infoToJson(v: VideoInfo): JsonNode =
     "audioBitrateFmt": formatBitrate(v.audioBitrateBps)
   }
 
-proc estToJson(e: SizeEstimate, origBytes: int64): JsonNode =
+proc estToJson(e: SizeEstimate, origBytes: int64, warn = ""): JsonNode =
   %*{
     "estimatedBytes": e.estimatedBytes,
     "estimatedFmt": formatBytes(e.estimatedBytes),
@@ -174,7 +174,9 @@ proc estToJson(e: SizeEstimate, origBytes: int64): JsonNode =
     "isSampled": e.isSampled,
     "sampledCq": e.sampledCq,
     "sampledMetricScore": round(e.sampledMetricScore, 2),
+    "previewPath": e.previewPath,
     "note": e.note,
+    "warn": warn,
     "origFmt": formatBytes(origBytes)
   }
 
@@ -285,7 +287,7 @@ proc buildHtmlPage(token: string, initialFile: string): string =
 <script>
 const TOKEN = """" & token & """";
 const INITIAL_FILE = """" & safeInit & """";
-let state = { loaded: false, lastOut: "", pollTimer: null, initData: null };
+let state = { loaded: false, lastOut: "", previewPath: "", pollTimer: null, initData: null };
 
 async function api(path, body) {
   const opts = { headers: { "X-VidTool-Token": TOKEN, "Content-Type": "application/json" } };
@@ -367,7 +369,8 @@ async function applyProfile(idx) {
 function renderEst(e) {
   const box = document.getElementById("estBox");
   const tag = e.isSampled ? "Sampled Output" : "Estimated Output";
-  box.innerHTML = `Current: ${e.origFmt} &rarr; ${tag}: ~${e.estimatedFmt} (${e.savingsPct}% smaller)<small>${e.note}</small>`;
+  const warnHtml = e.warn ? `<small style="color:var(--warn)">&#9888; ${e.warn}</small>` : "";
+  box.innerHTML = `Current: ${e.origFmt} &rarr; ${tag}: ~${e.estimatedFmt} (${e.savingsPct}% smaller)<small>${e.note}</small>${warnHtml}`;
 }
 
 async function refreshEstimate() {
@@ -417,7 +420,9 @@ async function pollStatus() {
     if (s.success) {
       state.lastOut = s.outputPath;
       document.getElementById("openDirBtn").disabled = false;
-      document.getElementById("playBtn").disabled = false;
+      const pb = document.getElementById("playBtn");
+      pb.textContent = "Play Result";
+      pb.disabled = false;
       document.getElementById("statusTxt").textContent =
         `Done in ${s.elapsedSec.toFixed(1)}s (${s.avgSpeedX.toFixed(2)}x) — ${s.outputFmt} (${s.savingsPct.toFixed(1)}% smaller)`;
       const sc = document.getElementById("scoreBox");
@@ -470,7 +475,18 @@ async function boot() {
     document.getElementById("statusTxt").textContent = "Running perceptual auto-pilot probe (~2-5s)...";
     const r = await api("/api/sample", gatherSettings());
     setBusy(false);
-    if (r.ok) { renderEst(r.est); document.getElementById("statusTxt").textContent = "Sample complete."; }
+    if (r.ok) {
+      renderEst(r.est);
+      if (r.est.previewPath) {
+        state.previewPath = r.est.previewPath;
+        const pb = document.getElementById("playBtn");
+        pb.textContent = "Play Preview";
+        pb.disabled = false;
+        document.getElementById("statusTxt").textContent = "Sample complete — click 'Play Preview' to inspect quality!";
+      } else {
+        document.getElementById("statusTxt").textContent = "Sample complete.";
+      }
+    }
     else { document.getElementById("statusTxt").textContent = "Sample failed: " + r.err; }
   };
   document.getElementById("startBtn").onclick = async () => {
@@ -484,7 +500,10 @@ async function boot() {
   };
   document.getElementById("cancelBtn").onclick = async () => { await api("/api/cancel", {}); };
   document.getElementById("openDirBtn").onclick = async () => { await api("/api/open", { path: state.lastOut, reveal: true }); };
-  document.getElementById("playBtn").onclick = async () => { await api("/api/open", { path: state.lastOut, reveal: false }); };
+  document.getElementById("playBtn").onclick = async () => {
+    const target = state.lastOut || state.previewPath;
+    if (target) await api("/api/open", { path: target, reveal: false });
+  };
 
   await applyProfile(0);
   if (INITIAL_FILE) loadPath(INITIAL_FILE);
@@ -538,6 +557,8 @@ proc runWebGui*(paths: FfmpegPaths, caps: FfmpegCaps, encoders: seq[EncoderDevic
 
   var cachedInfo: VideoInfo
   var hasCachedInfo = false
+  var cachedSampledCq = 0
+  var cachedSampledContent = ctAuto
 
   while true:
     var client: Socket
@@ -661,10 +682,11 @@ proc runWebGui*(paths: FfmpegPaths, caps: FfmpegCaps, encoders: seq[EncoderDevic
           sendHttp(client, "200 OK", "application/json", $(%*{"ok": false, "err": pr.err}))
         else:
           cachedInfo = pr.info; hasCachedInfo = true
+          cachedSampledCq = 0; cachedSampledContent = ctAuto
           let effB = if s.encoder.workerBackends.len > 0: s.encoder.workerBackends[0] else: s.encoder.backend
           let defOut = defaultOutputPath(s.inputPath, "_compressed", preferredExtFor(effB, s.audioMode))
           let est = computeSizeEstimate(pr.info, s)
-          sendHttp(client, "200 OK", "application/json", $(%*{"ok": true, "info": infoToJson(pr.info), "defaultOut": defOut, "est": estToJson(est, pr.info.fileSizeBytes)}))
+          sendHttp(client, "200 OK", "application/json", $(%*{"ok": true, "info": infoToJson(pr.info), "defaultOut": defOut, "est": estToJson(est, pr.info.fileSizeBytes, tradeoffWarnings(s))}))
 
       elif reqPath == "/api/estimate" and meth == "POST":
         let j = parseJson(body)
@@ -675,10 +697,11 @@ proc runWebGui*(paths: FfmpegPaths, caps: FfmpegCaps, encoders: seq[EncoderDevic
         if not hasCachedInfo:
           sendHttp(client, "200 OK", "application/json", $(%*{"ok": false, "err": "No video loaded"}))
         else:
+          cachedSampledCq = 0; cachedSampledContent = ctAuto
           let est = computeSizeEstimate(cachedInfo, s)
           let effB = if s.encoder.workerBackends.len > 0: s.encoder.workerBackends[0] else: s.encoder.backend
           let sug = defaultOutputPath(s.inputPath, "_compressed", preferredExtFor(effB, s.audioMode))
-          sendHttp(client, "200 OK", "application/json", $(%*{"ok": true, "est": estToJson(est, cachedInfo.fileSizeBytes), "suggestedOut": sug}))
+          sendHttp(client, "200 OK", "application/json", $(%*{"ok": true, "est": estToJson(est, cachedInfo.fileSizeBytes, tradeoffWarnings(s)), "suggestedOut": sug}))
 
       elif reqPath == "/api/sample" and meth == "POST":
         let j = parseJson(body)
@@ -687,12 +710,17 @@ proc runWebGui*(paths: FfmpegPaths, caps: FfmpegCaps, encoders: seq[EncoderDevic
           sendHttp(client, "200 OK", "application/json", $(%*{"ok": false, "err": "Load a video first"}))
         else:
           let (ok, est, err) = runSampleEstimate(paths.ffmpeg, cachedInfo, s)
-          if ok: sendHttp(client, "200 OK", "application/json", $(%*{"ok": true, "est": estToJson(est, cachedInfo.fileSizeBytes)}))
+          if ok:
+            cachedSampledCq = est.sampledCq
+            cachedSampledContent = est.sampledContent
+            sendHttp(client, "200 OK", "application/json", $(%*{"ok": true, "est": estToJson(est, cachedInfo.fileSizeBytes, tradeoffWarnings(s))}))
           else: sendHttp(client, "200 OK", "application/json", $(%*{"ok": false, "err": err}))
 
       elif reqPath == "/api/start" and meth == "POST":
         let j = parseJson(body)
-        let s = settingsFromJson(j, encoders, caps)
+        var s = settingsFromJson(j, encoders, caps)
+        if cachedSampledCq > 0: s.sampledCqOverride = cachedSampledCq
+        if cachedSampledContent != ctAuto: s.sampledContent = cachedSampledContent
         var alreadyRunning = false
         withLock gWebLock: alreadyRunning = gWebJob.running
         if alreadyRunning:

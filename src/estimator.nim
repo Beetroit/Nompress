@@ -1,5 +1,23 @@
-import std/[math, strformat]
+import std/[math, strformat, strutils]
 import types
+
+proc tradeoffWarnings*(settings: EncodeSettings): string =
+  ## Surfaces silent single-engine/CAE/scorecard fallbacks so the UI never hides what will actually run.
+  var parts: seq[string] = @[]
+  if settings.enableDedup and settings.encoder.isTurbo:
+    parts.add("VFR Dedup uses single-GPU/CPU (TURBO paused)")
+  if settings.enableCae:
+    if settings.enableDedup:
+      parts.add("CAE skipped (VFR Dedup)")
+    elif settings.mode != cmAutoPerceptual:
+      parts.add("CAE needs Auto Perceptual mode")
+    elif not settings.encoder.isHomogeneous:
+      parts.add("CAE skipped (mixed GPUs)")
+  if settings.enableDedup and settings.verifyQuality:
+    parts.add("Scorecard skipped (VFR)")
+  if parts.len > 0:
+    return parts.join(" | ")
+  return ""
 
 proc effectiveAudioKbps*(info: VideoInfo, audioMode: AudioMode): int =
   if not info.hasAudio or audioMode == amNoAudio:

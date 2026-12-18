@@ -88,9 +88,9 @@ proc codecNameForBackend*(b: EncoderBackend): string {.gcsafe.} =
 proc nvencPresetArg(p: SpeedPreset): string =
   case p
   of spFastest:  "p1"
-  of spFast:     "p3"
-  of spBalanced: "p5"
-  of spQuality:  "p6"
+  of spFast:     "p2"
+  of spBalanced: "p3"
+  of spQuality:  "p4"
   of spArchival: "p7"
 
 proc x264PresetArg(p: SpeedPreset): string =
@@ -144,10 +144,12 @@ proc shouldUse10Bit*(info: VideoInfo, settings: EncodeSettings, backend: Encoder
   of bdAuto:
     if info.isHdr or info.bitDepth >= 10:
       return caps.supports10Bit or isCpuBackend(backend)
-    # 10-bit AV1/HEVC saves 5-15% bitrate and eliminates gradient banding even on 8-bit sources
-    if settings.preset == spFastest:
-      return false
-    return caps.supports10Bit or isCpuBackend(backend)
+    # Always use 10-bit for CPU encoders, Archival preset, or AV1 NVENC (zero-copy -highbitdepth 1).
+    # Keep 8-bit zero-copy CUDA/D3D11/QSV on 8-bit SDR sources for hevc_*/h264_* to avoid slow PCIe CPU copy.
+    if isCpuBackend(backend) or settings.preset == spArchival or
+       (backend == ebNvencAv1 and caps.supports10Bit):
+      return caps.supports10Bit or isCpuBackend(backend)
+    return false
 
 proc buildScaleDims*(info: VideoInfo, scale: ScaleOption): tuple[needed: bool, w: int, h: int] {.gcsafe.} =
   case scale
@@ -352,7 +354,7 @@ proc buildFfmpegArgs*(
 
   case backendOverride
   of ebNvencAv1, ebNvencHevc, ebNvencH264:
-    let nvPreset = if forSample and settings.preset in [spQuality, spArchival]: "p4" else: nvencPresetArg(settings.preset)
+    let nvPreset = nvencPresetArg(settings.preset)
     args.add(["-preset", nvPreset])
     if settings.preset == spFastest:
       args.add([
@@ -365,11 +367,15 @@ proc buildFfmpegArgs*(
         args.add(["-tune", "uhq"])
       else:
         args.add(["-tune", "hq"])
-      if capsOverride.supportsMultipass and settings.preset in [spBalanced, spQuality, spArchival] and not forSample:
+      if settings.preset == spArchival and capsOverride.supportsMultipass and not forSample:
         args.add(["-multipass", "fullres"])
-      if capsOverride.supportsLookahead and settings.preset in [spBalanced, spQuality, spArchival]:
-        let la = if forSample: "12" elif settings.preset == spArchival: "32" elif settings.preset == spQuality: "24" else: "18"
-        args.add(["-rc-lookahead", la])
+      else:
+        # Disable multipass on Fast/Balanced/Quality: avoids 2x NVENC pass & matches/beats size at 4K
+        args.add(["-multipass", "disabled"])
+      if settings.preset == spArchival and capsOverride.supportsLookahead and not forSample:
+        args.add(["-rc-lookahead", "32"])
+      else:
+        args.add(["-rc-lookahead", "0"])
       args.add(["-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8"])
       if settings.preset == spArchival and capsOverride.supportsTemporalFilter and not forSample:
         args.add(["-tf_level", "4"])
