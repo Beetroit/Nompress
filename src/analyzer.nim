@@ -165,31 +165,30 @@ proc buildChunkPlan*(
     let dur = if isLast: max(0.5, videoDur - s) else: max(0.5, snapped[i + 1] - s)
     result.add(ChunkRange(startSec: s, durSec: dur, isLast: isLast))
 
-proc classifyContentType*(
+proc measureDedupKeptRatio*(
   ffmpegPath: string,
   info: VideoInfo,
-  requested: ContentType,
   hasMpdecimate: bool,
   cancelFlag: CancelFlag = nil
-): ContentType {.gcsafe.} =
-  ## Fast (~0.4s) content-type detector: distinguishes Screen/UI recordings (high duplicate frame ratio)
-  ## from Live Action / Film so encoder params (SVT-AV1 scm=2, film-grain, VFR dedup) auto-tune accurately.
-  if requested != ctAuto:
-    return requested
+): float {.gcsafe.} =
+  ## Measures fraction of frames KEPT (not dropped as duplicates) by mpdecimate across 2-3 fast
+  ## downscaled slices (~0.4s). Returns 1.0 if unavailable or inconclusive.
   if not hasMpdecimate or info.durationSec < 2.0:
-    return ctLiveAction
+    return 1.0
 
   let fps = if info.fps > 1.0: info.fps else: 30.0
   let dur = min(1.5, info.durationSec * 0.4)
   let expectedPerSlice = max(5.0, fps * dur)
-  let pcts = if info.durationSec >= 6.0: @[0.25, 0.65] else: @[0.20]
+  let pcts = if info.durationSec >= 10.0: @[0.18, 0.50, 0.80]
+             elif info.durationSec >= 6.0: @[0.25, 0.65]
+             else: @[0.20]
 
   var totalExpected = 0.0
   var totalKept = 0.0
 
   for pct in pcts:
     if cancelFlag != nil and cancelFlag[].load():
-      return ctLiveAction
+      return 1.0
     let s = clamp(info.durationSec * pct, 0.0, max(0.0, info.durationSec - dur))
     let args = @[
       "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -220,7 +219,21 @@ proc classifyContentType*(
       discard
 
   if totalExpected > 0.0:
-    let dropRatio = 1.0 - (totalKept / totalExpected)
-    if dropRatio >= 0.35:
-      return ctScreen
+    return clamp(totalKept / totalExpected, 0.05, 1.0)
+  return 1.0
+
+proc classifyContentType*(
+  ffmpegPath: string,
+  info: VideoInfo,
+  requested: ContentType,
+  hasMpdecimate: bool,
+  cancelFlag: CancelFlag = nil
+): ContentType {.gcsafe.} =
+  ## Fast (~0.4s) content-type detector: distinguishes Screen/UI recordings (high duplicate frame ratio)
+  ## from Live Action / Film so encoder params (SVT-AV1 scm=2, film-grain, VFR dedup) auto-tune accurately.
+  if requested != ctAuto:
+    return requested
+  let keptRatio = measureDedupKeptRatio(ffmpegPath, info, hasMpdecimate, cancelFlag)
+  if (1.0 - keptRatio) >= 0.35:
+    return ctScreen
   return ctLiveAction

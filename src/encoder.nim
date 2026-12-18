@@ -1,4 +1,4 @@
-import std/[os, osproc, streams, strutils, strformat, times, atomics, locks]
+import std/[os, osproc, streams, strutils, strformat, times, atomics, locks, math]
 import types, estimator, encoder_args, analyzer, perceptual
 
 export CancelFlag, killActiveEncodeProcess, sameFilePath, codecNameForBackend, buildFfmpegArgs
@@ -870,7 +870,28 @@ proc runSampleEstimate*(
 ): tuple[ok: bool, est: SizeEstimate, err: string] {.gcsafe.} =
   let primaryBackend = if settings.encoder.workerBackends.len > 0: settings.encoder.workerBackends[0] else: settings.encoder.backend
   let primaryCaps = if settings.encoder.workerCaps.len > 0: settings.encoder.workerCaps[0] else: settings.encoder.caps
-  let resolvedContent = classifyContentType(ffmpegPath, info, settings.contentType, settings.ffmpegCaps.hasMpdecimate)
+
+  # Run mpdecimate probe once if needed for either Auto content detection OR VFR dedup size adjustment
+  var keptRatio = 1.0
+  let needDedupProbe = (settings.enableDedup and settings.ffmpegCaps.hasMpdecimate) or
+                       (settings.contentType == ctAuto and settings.ffmpegCaps.hasMpdecimate)
+  if needDedupProbe:
+    keptRatio = measureDedupKeptRatio(ffmpegPath, info, settings.ffmpegCaps.hasMpdecimate)
+  let resolvedContent =
+    if settings.contentType != ctAuto: settings.contentType
+    elif (1.0 - keptRatio) >= 0.35: ctScreen
+    else: ctLiveAction
+
+  let vfrBitrateFactor = if settings.enableDedup and settings.ffmpegCaps.hasMpdecimate and keptRatio < 0.98:
+    clamp(pow(keptRatio, 0.55), 0.25, 1.0)
+  else: 1.0
+  let vfrNote = if settings.enableDedup and settings.ffmpegCaps.hasMpdecimate and keptRatio < 0.98:
+    &" | VFR ~{int(round((1.0 - keptRatio) * 100.0))}% dup dropped"
+  else: ""
+
+  let videoDur = if info.videoDurationSec > 0.0: info.videoDurationSec else: max(1.0, info.durationSec)
+  let audioDur = if info.audioDurationSec > 0.0: info.audioDurationSec else: max(1.0, info.durationSec)
+  let origBytes = max(info.fileSizeBytes, 1'i64)
 
   if settings.mode == cmAutoPerceptual:
     let r = findOptimalCqPerceptual(ffmpegPath, info, settings, primaryBackend, primaryCaps, resolvedContent)
@@ -879,16 +900,22 @@ proc runSampleEstimate*(
     let previewFile = renderPreviewClip(ffmpegPath, info, settings, primaryBackend, primaryCaps, r.optimalCq, resolvedContent)
     let mName = metricShortName(settings.metric)
     let audKbps = effectiveAudioKbps(info, settings.audioMode)
+    let adjVidKbps = max(40, int(round(float(r.projectedVideoKbps) * vfrBitrateFactor)))
+    let adjTotalBytes = if vfrBitrateFactor < 1.0:
+      int64(float(bytesForStreams(adjVidKbps, audKbps, videoDur, audioDur)) * 1.008)
+    else:
+      r.projectedBytes
+    let adjSavings = (1.0 - float(adjTotalBytes) / float(origBytes)) * 100.0
     let prevHint = if previewFile.len > 0: " | Preview ready!" else: ""
     let est = SizeEstimate(
-      estimatedBytes: r.projectedBytes,
-      minEstimatedBytes: int64(float(r.projectedBytes) * 0.88),
-      maxEstimatedBytes: int64(float(r.projectedBytes) * 1.15),
-      estimatedVideoKbps: r.projectedVideoKbps,
-      expectedVideoKbps: r.projectedVideoKbps,
+      estimatedBytes: adjTotalBytes,
+      minEstimatedBytes: int64(float(adjTotalBytes) * 0.88),
+      maxEstimatedBytes: int64(float(adjTotalBytes) * 1.15),
+      estimatedVideoKbps: adjVidKbps,
+      expectedVideoKbps: adjVidKbps,
       estimatedAudioKbps: audKbps,
-      savingsPct: r.savingsPct,
-      capSavingsPct: r.savingsPct,
+      savingsPct: adjSavings,
+      capSavingsPct: adjSavings,
       qualityLabel: &"{mName} {r.achievedScore:.1f} @ CQ {r.optimalCq}",
       isExact: false,
       isSampled: true,
@@ -896,13 +923,11 @@ proc runSampleEstimate*(
       sampledMetricScore: r.achievedScore,
       sampledContent: resolvedContent,
       previewPath: previewFile,
-      note: &"Auto-Pilot found CQ {r.optimalCq} ({mName} {r.achievedScore:.1f}) | ~{r.projectedVideoKbps}k + {audKbps}k audio | {$resolvedContent}{prevHint}"
+      note: &"Auto-Pilot found CQ {r.optimalCq} ({mName} {r.achievedScore:.1f}) | ~{adjVidKbps}k + {audKbps}k audio | {$resolvedContent}{vfrNote}{prevHint}"
     )
     return (true, est, "")
 
   # Non-perceptual fast 3-slice measurement (size + quality score!)
-  let videoDur = if info.videoDurationSec > 0.0: info.videoDurationSec else: max(1.0, info.durationSec)
-  let audioDur = if info.audioDurationSec > 0.0: info.audioDurationSec else: max(1.0, info.durationSec)
   let tempDir = getTempDir() / &".vidtool_sample_{getCurrentProcessId()}_{int(epochTime() * 1000.0)}"
   createDir(tempDir)
   defer:
@@ -953,10 +978,10 @@ proc runSampleEstimate*(
         inc scoreCount
 
   let previewFile = renderPreviewClip(ffmpegPath, info, settings, primaryBackend, primaryCaps, cqUse, resolvedContent)
-  let measuredVideoKbps = max(40, int((float(sumVidBytes) * 8.0 / max(0.5, sumDur)) / 1000.0))
+  let rawVideoKbps = max(40, int((float(sumVidBytes) * 8.0 / max(0.5, sumDur)) / 1000.0))
+  let measuredVideoKbps = max(40, int(round(float(rawVideoKbps) * vfrBitrateFactor)))
   let audioKbps = effectiveAudioKbps(info, settings.audioMode)
   let projTotalBytes = int64(float(bytesForStreams(measuredVideoKbps, audioKbps, videoDur, audioDur)) * 1.008)
-  let origBytes = max(info.fileSizeBytes, 1'i64)
   let savings = (1.0 - float(projTotalBytes) / float(origBytes)) * 100.0
   let avgScore = if scoreCount > 0: sumScore / float(scoreCount) else: 0.0
   let scoreStr = if scoreCount > 0: &" | Est. XPSNR: {avgScore:.1f}" else: ""
@@ -978,6 +1003,6 @@ proc runSampleEstimate*(
     sampledMetricScore: avgScore,
     sampledContent: resolvedContent,
     previewPath: previewFile,
-    note: &"Sampled {starts.len}x1.5s: ~{measuredVideoKbps}k + {audioKbps}k audio{scoreStr} | {$resolvedContent}{prevHint}"
+    note: &"Sampled {starts.len}x1.5s: ~{measuredVideoKbps}k + {audioKbps}k audio{scoreStr} | {$resolvedContent}{vfrNote}{prevHint}"
   )
   return (true, est, "")
