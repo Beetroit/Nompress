@@ -115,6 +115,7 @@ const
   CBN_SELCHANGE*       = 1
 
   EN_CHANGE*           = 0x0300
+  EN_KILLFOCUS*        = 0x0200
   BN_CLICKED*          = 0
 
   TBS_HORZ*            = 0x0000'u32
@@ -152,6 +153,8 @@ const
   OFN_PATHMUSTEXIST*   = 0x00000800'u32
   OFN_OVERWRITEPROMPT* = 0x00000002'u32
   OFN_NOCHANGEDIR*     = 0x00000008'u32
+  OFN_ALLOWMULTISELECT* = 0x00000200'u32
+  OFN_EXPLORER*        = 0x00080000'u32
 
   MB_OK*               = 0x00000000'u32
   MB_ICONERROR*        = 0x00000010'u32
@@ -208,6 +211,7 @@ proc GetSaveFileNameW*(lpofn: ptr OPENFILENAMEW): WINBOOL {.stdcall, dynlib: "co
 proc DragAcceptFiles*(hWnd: HWND, fAccept: WINBOOL) {.stdcall, dynlib: "shell32", importc.}
 proc DragQueryFileW*(hDrop: HDROP, iFile: UINT, lpszFile: WideCString, cch: UINT): UINT {.stdcall, dynlib: "shell32", importc.}
 proc DragFinish*(hDrop: HDROP) {.stdcall, dynlib: "shell32", importc.}
+proc ShellExecuteW*(hwnd: HWND, lpOperation, lpFile, lpParameters, lpDirectory: WideCString, nShowCmd: int32): HINSTANCE {.stdcall, dynlib: "shell32", importc.}
 
 proc loword*(x: WPARAM): uint16 {.inline.} = uint16(x and 0xFFFF'u)
 proc hiword*(x: WPARAM): uint16 {.inline.} = uint16((x shr 16) and 0xFFFF'u)
